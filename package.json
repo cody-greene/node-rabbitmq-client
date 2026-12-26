@@ -3,7 +3,7 @@
   "version": "5.2.0",
   "description": "Robust, typed, RabbitMQ (0-9-1) client library",
   "engines": {
-    "node": ">=16"
+    "node": ">=18"
   },
   "homepage": "https://github.com/cody-greene/node-rabbitmq-client",
   "repository": {
