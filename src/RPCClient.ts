@@ -25,7 +25,7 @@ export interface RPCProps {
   /** Define any queues to be declared before the first publish and whenever
    * the connection is reset. Same as {@link Channel.queueDeclare} */
   queues?: Array<MethodParams[Cmd.QueueDeclare]>
-  /** Max time to wait for a response, in milliseconds.
+  /** Max time to publish and receive a response per attempt, in milliseconds.
    * Must be > 0. Note that the acquireTimeout will also affect requests.
    * @default 30_000
    * */
@@ -192,22 +192,31 @@ export class RPCClient {
 
       const id = String(++this._id)
       const timeout = this._props.timeout == null ? DEFAULT_TIMEOUT : this._props.timeout
-      await this._ch!.basicPublish({
-        ...(typeof envelope === 'string' ? {routingKey: envelope} : envelope),
-        replyTo: 'amq.rabbitmq.reply-to',
-        correlationId: id,
-        expiration: String(timeout)
-      }, body)
-
-      const dfd = createDeferred<AsyncMessage>()
+      // Direct Reply-To can deliver the response before the publisher confirm.
+      const reply = createDeferred<AsyncMessage>(true)
+      this._requests.set(id, reply)
+      const deadline = createDeferred<never>()
       const timer = setTimeout(() => {
-        dfd.reject(new AMQPError('RPC_TIMEOUT', 'RPC response timed out'))
-        this._requests.delete(id)
+        deadline.reject(new AMQPError('RPC_TIMEOUT', 'RPC response timed out'))
       }, timeout)
-      this._requests.set(id, dfd)
 
-      // remember to stop the timer if we get a response or if there is some other failure
-      return await dfd.promise.finally(() =>{ clearTimeout(timer) })
+      try {
+        const published = this._ch!.basicPublish({
+          ...(typeof envelope === 'string' ? {routingKey: envelope} : envelope),
+          replyTo: 'amq.rabbitmq.reply-to',
+          correlationId: id,
+          expiration: String(timeout)
+        }, body)
+        // Preserve the publish error if the channel also closes the request.
+        return await Promise.race([published.then(() => reply.promise), deadline.promise])
+      } catch (err) {
+        // close() may already be waiting on this reply.
+        reply.reject(err)
+        throw err
+      } finally {
+        clearTimeout(timer)
+        this._requests.delete(id)
+      }
     } catch (err) {
       if (++attempts >= maxAttempts) {
         Error.captureStackTrace(err) // original async trace is likely not useful to users
