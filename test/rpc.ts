@@ -1,11 +1,21 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import Connection, {ConsumerHandler} from '../src'
-import {expectEvent} from '../src/util'
+import {createDeferred, expectEvent} from '../src/util'
 import {autoTeardown, createIterableConsumer, sleep, useFakeServer} from './util'
 import { AsyncMessage, Cmd, DataFrame, encodeFrame, FrameType, MethodFrame } from '../src/codec'
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL
+
+async function nextRPCChannel(rabbit: Connection) {
+  const ch = await rabbit.acquire({emitErrorsFromChannel: true})
+  const acquire = rabbit.acquire
+  rabbit.acquire = async () => {
+    rabbit.acquire = acquire
+    return ch
+  }
+  return ch
+}
 
 test('basic rpc setup', async () => {
   const rabbit = autoTeardown(new Connection(RABBITMQ_URL))
@@ -21,6 +31,47 @@ test('basic rpc setup', async () => {
   await expectEvent(server, 'ready')
   const res = await client.send(queue, 'PING')
   assert.equal(res.body, 'PONG', 'got the response')
+})
+
+test('rpc keeps a reply delivered before the publish confirm', async () => {
+  const rabbit = autoTeardown(new Connection(RABBITMQ_URL))
+  const server = autoTeardown(rabbit.createConsumer({
+    queue: '',
+    queueOptions: {exclusive: true}
+  }, async (msg, reply) => {
+    await reply('PONG')
+  }))
+  await expectEvent(server, 'ready')
+
+  const ch = await nextRPCChannel(rabbit)
+  const client = autoTeardown(rabbit.createRPCClient({confirm: true, timeout: 1000}))
+  const consume = ch.basicConsume.bind(ch)
+  const publish = ch.basicPublish.bind(ch)
+  const delivered = createDeferred<void>()
+  ch.basicConsume = (params, cb) => consume(params, msg => {
+    cb(msg)
+    delivered.resolve()
+  })
+  ch.basicPublish = async (envelope, body) => {
+    await publish(envelope, body)
+    await delivered.promise
+  }
+
+  const res = await client.send(server.queue, 'PING')
+  assert.equal(res.body, 'PONG')
+  assert.equal(client._requests.size, 0)
+})
+
+test('rpc timeout also bounds a pending publish confirm', {timeout: 2000}, async () => {
+  const rabbit = autoTeardown(new Connection(RABBITMQ_URL))
+  const ch = await nextRPCChannel(rabbit)
+  const client = autoTeardown(rabbit.createRPCClient({confirm: true, timeout: 50}))
+  const confirm = createDeferred<void>()
+  ch.basicPublish = () => confirm.promise
+
+  await assert.rejects(client.send('queue', 'PING'), {code: 'RPC_TIMEOUT'})
+  assert.equal(client._requests.size, 0)
+  confirm.reject(new Error('late publish failure'))
 })
 
 test('rpc can timeout', async () => {
@@ -57,11 +108,18 @@ test('rpc failure modes', async () => {
 
   await rabbit.queueDeclare({queue, exclusive: true})
 
-  // 'can encounter a ChannelError'
+  // Only the second publish should be unconfirmed when the channel closes.
+  const ch = await nextRPCChannel(rabbit)
+  const publish = ch.basicPublish.bind(ch)
+  const confirmed = createDeferred<void>()
+  ch.basicPublish = async (envelope, body) => {
+    await publish(envelope, body)
+    confirmed.resolve()
+  }
   const [r1, r2] = await Promise.allSettled([
     client.send({routingKey: queue}, ''),
     // should fail since the exchange does not exist
-    client.send({exchange: '__bc84b490a8dab5a0__', routingKey: queue}, ''),
+    confirmed.promise.then(() => client.send({exchange: '__bc84b490a8dab5a0__', routingKey: queue}, '')),
   ])
   assert.equal(r1.status, 'rejected')
   assert.equal(r1.reason.code, 'RPC_CLOSED', 'channel closed before timeout')
@@ -134,6 +192,7 @@ test('rpc discard late responses', async () => {
     queue,
     queueOptions: {exclusive: true}
   }))
+  await expectEvent(server, 'ready')
 
   const client = autoTeardown(rabbit.createRPCClient({confirm: true, timeout: 50}))
 
